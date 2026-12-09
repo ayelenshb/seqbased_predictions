@@ -14,7 +14,7 @@ It can also be used from Python:
 
 ```python
 from seqbased_predictions import Case, run_case
-case = Case(fasta="HIV_FPV.fasta", name="HIV_FPV", phenotype="FPV-IP (%)",
+case = Case(fasta="alignments/HIV_FPV.fasta", name="HIV_FPV", phenotype="FPV-IP (%)",
             phenotype_index=-1, create_alphabet=True)
 summary = run_case(case)
 ```

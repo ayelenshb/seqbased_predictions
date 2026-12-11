@@ -222,5 +222,5 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# Figures (regeneratable from result CSVs)
-results/**/*.png
+# Results 
+results/

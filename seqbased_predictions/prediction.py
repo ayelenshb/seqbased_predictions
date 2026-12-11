@@ -5,6 +5,10 @@ In each replicate: the sequences are split into training and validation; with th
 training-training pairs, |ΔPh| = a·divergence + b is fitted; for each validation sequence,
 |ΔPh| against each training sequence is predicted and the phenotype t that minimizes
 Σ_j (|ΔPh|_pred,j − |Ph_j − t|)² is found.
+
+Those two steps are `fit_line` and `predict_sequence`. They are kept apart from `predict` so that
+the same prediction can be made with another training set, for example the whole alignment when
+the phenotype of a sequence that is not in it has to be predicted.
 """
 import math
 from typing import List, NamedTuple
@@ -36,6 +40,28 @@ def _safe_linregress(x, y):
         return (0.0, float(y.mean()), 0.0, 1.0, 0.0)
     r = linregress(x, y)
     return (r.slope, r.intercept, r.rvalue, r.pvalue, r.stderr)
+
+
+def fit_line(divergence, dphen):
+    """
+    Fits |ΔPh| = a·divergence + b over a set of sequence pairs. Returns (a, b, r).
+
+    divergence  divergence of each pair with a selection of positions
+    dphen       |ΔPh| of the same pairs
+    """
+    a, b, r, _, _ = _safe_linregress(divergence, dphen)
+    return a, b, r
+
+
+def predict_sequence(divergence, a, b, partner_phenotypes):
+    """
+    Phenotype of one sequence, from its divergence against a set of sequences of known phenotype.
+
+    |ΔPh| against each partner is predicted with the fitted line, and the phenotype that best
+    agrees with all of them at once is returned.
+    """
+    divergence = np.asarray(divergence, dtype=np.float64)
+    return minimize_phenotype(a * divergence + b, partner_phenotypes)
 
 
 def minimize_phenotype(dphen_pred, known_ph):
@@ -85,7 +111,7 @@ def predict(vector, data, partitions) -> List[Replicate]:
         in_i = np.isin(iu, train)
         in_j = np.isin(ju, train)
         m_train = in_i & in_j
-        a, b, r_train, _, _ = _safe_linregress(x[m_train], dif[m_train])
+        a, b, r_train = fit_line(x[m_train], dif[m_train])
 
         m_val = in_i ^ in_j
         i_is_train = in_i[m_val]
@@ -97,8 +123,7 @@ def predict(vector, data, partitions) -> List[Replicate]:
             rows = seq_val == s
             if not rows.any():
                 continue
-            dphen_pred = a * x_val[rows] + b
-            pred.append(minimize_phenotype(dphen_pred, phen[seq_train[rows]]))
+            pred.append(predict_sequence(x_val[rows], a, b, phen[seq_train[rows]]))
             obs.append(phen[s])
             val_ok.append(s)
         obs = np.array(obs)

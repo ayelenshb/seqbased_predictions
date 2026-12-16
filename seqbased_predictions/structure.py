@@ -28,7 +28,7 @@ from Bio.PDB import MMCIFParser, PDBParser
 
 from .alignment import ColumnMapping, map_to_msa_columns
 from .data import read_fasta
-from .output import file_name
+from .output import file_name, read_selected_positions  # noqa: F401 (re-exported)
 
 RCSB_URL = "https://files.rcsb.org/download/{pdb_id}.{ext}"
 
@@ -197,20 +197,9 @@ def convert_pairs_aln_to_pdb(epistasis_pairs_aln, aln_to_pdb, drop_missing=True)
 
 
 # --------------------------------------------------------------------------- selected positions
-def read_selected_positions(results_dir, case_name, variant):
-    """
-    Positions selected by a variant in a run (<results_dir>/<case_name>/positions_<variant>.csv).
-    Returns (distinct positions, pairs); pairs is None for the single-position variants.
-    """
-    path = os.path.join(results_dir, case_name, f"positions_{file_name(variant)}.csv")
-    if not os.path.exists(path):
-        raise ValueError(f"Not found: {path}")
-    df = pd.read_csv(path)
-    if "position" in df.columns:
-        return sorted(int(p) for p in df["position"]), None
-    pairs = [[int(a), int(b)] for a, b in zip(df["position_1"], df["position_2"])]
-    return sorted({p for pair in pairs for p in pair}), pairs
-
+# read_selected_positions lives in output.py, next to the code that writes those files, because the
+# prediction of uncharacterized sequences reads them too. It is re-exported here so that
+# `from seqbased_predictions.structure import read_selected_positions` keeps working.
 
 def consensus(items_per_run, min_fraction):
     """

@@ -1,8 +1,11 @@
-"""Result files (CSV and JSON)."""
+"""Result files (CSV and JSON): how a run is written, and how it is read back."""
 import datetime
 import json
+import os
 import platform
 import re
+from dataclasses import dataclass
+from typing import List
 
 import numpy as np
 import pandas as pd
@@ -73,3 +76,64 @@ def write_config(path, case, extra):
             "versions": versions(), **extra}
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=1, default=lambda o: o.item() if hasattr(o, "item") else str(o))
+
+
+# --------------------------------------------------------------------------- reading a run back
+@dataclass
+class SavedSelection:
+    """
+    A selection read back from positions_<variant>.csv.
+
+    variant  name of the variant, as in summary.csv
+    mode     "singles" (positions) or "pairs" (position pairs)
+    items    one entry per weight: a column of the alignment (singles) or a pair [a, b] (pairs)
+    weights  weight of each item, in the same order
+
+    `items` and `weights` go together and are what the divergence of a sequence is built from.
+    `positions` is the set of distinct columns, which is what gets mapped to a structure.
+    """
+    variant: str
+    mode: str
+    items: list
+    weights: np.ndarray
+
+    @property
+    def positions(self) -> List[int]:
+        """Distinct columns of the alignment (1-based), sorted."""
+        if self.mode == "singles":
+            return sorted({int(c) for c in self.items})
+        return sorted({int(c) for pair in self.items for c in pair})
+
+    @property
+    def pairs(self):
+        """The pairs, or None for the single-position variants."""
+        return self.items if self.mode == "pairs" else None
+
+
+def read_selection(results_dir, case_name, variant) -> SavedSelection:
+    """
+    Reads back the selection of a variant of a run, with its weights
+    (<results_dir>/<case_name>/positions_<variant>.csv).
+    """
+    path = os.path.join(results_dir, case_name, f"positions_{file_name(variant)}.csv")
+    if not os.path.exists(path):
+        raise ValueError(f"Not found: {path}")
+    df = pd.read_csv(path)
+    if "weight" not in df.columns:
+        raise ValueError(f"{path} has no 'weight' column")
+    weights = df["weight"].to_numpy(dtype=np.float64)
+    if "position" in df.columns:
+        return SavedSelection(variant, "singles", [int(p) for p in df["position"]], weights)
+    if "position_1" in df.columns and "position_2" in df.columns:
+        pairs = [[int(a), int(b)] for a, b in zip(df["position_1"], df["position_2"])]
+        return SavedSelection(variant, "pairs", pairs, weights)
+    raise ValueError(f"{path} has neither a 'position' column nor 'position_1'/'position_2'")
+
+
+def read_selected_positions(results_dir, case_name, variant):
+    """
+    Positions selected by a variant in a run. Returns (distinct positions, pairs); pairs is None
+    for the single-position variants. Use read_selection when the weights are needed too.
+    """
+    sel = read_selection(results_dir, case_name, variant)
+    return sel.positions, sel.pairs

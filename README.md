@@ -78,3 +78,52 @@ weights are randomly reassigned.
 
 r² is the square of Pearson's r between observed and predicted phenotypes (mean over
 replicates); RMSE pools all predictions from all replicates.
+
+## Predicting the phenotype of a sequence that is not in the alignment (optional)
+
+`seqbased_predictions.unknown` predicts the phenotype of uncharacterized sequences with the
+positions selected by each variant, using the whole alignment as the training set. It is the same
+prediction the method makes for a validation sequence, with one difference: the sequence is not in
+the alignment, so its divergence against every sequence of the MSA is computed on the fly.
+
+```python
+from seqbased_predictions.unknown import predict_unknown
+
+predictions = predict_unknown(case, "unknowns.fasta")
+```
+
+The sequences need no phenotype and do not have to be aligned: each one is written on the columns
+of the alignment with a pairwise alignment against its most similar MSA sequences, which never
+modifies the MSA or its column numbering. Residues with no column (insertions with respect to the
+alignment) are left out and counted.
+
+| Option | Default | Description |
+|---|---|---|
+| `variants` | every variant of the run | which ones to predict with |
+| `positions` | `"auto"` | `"auto"` uses the positions of the run when there is one and selects them now otherwise; `"results"` and `"compute"` force one or the other |
+| `align` | `True` | `False` takes the sequences as already written on the columns of the MSA |
+| `n_references` | `5` | MSA sequences used as references to align each one |
+| `replicate_spread` | `True` | also predicts with the model of each replicate |
+| `observed_from_id` | `False` | reads a phenotype from the ID of each sequence, to compare it against the predicted one |
+| `out_dir` | the results folder of the case | where the two files below are written |
+
+Positions selected in one run cannot be used with another configuration: the case is checked
+against the `config_used.json` of the run, and the ρ rebuilt from the positions and weights has to
+match the one the run reported. Both stop with an explicit message instead of giving a number that
+looks fine.
+
+### Outputs
+
+| File | Contents |
+|---|---|
+| `unknown_predictions.csv` | one row per sequence and variant (see below) |
+| `unknowns_aligned.fasta` | the sequences written on the columns of the alignment, to look at the alignment |
+
+Besides the predicted phenotype, each row carries what says how much it can be trusted:
+`replicates_mean` and `replicates_sd` (the same prediction made by the model of each replicate),
+`cv_r2` (the r² that variant reached in the run), `min_divergence` (how far the sequence is from
+the closest sequence of the alignment: a 0 means the selected positions do not tell it apart from
+one of them), `outside_fitted_range`, `n_gapped_positions` and `n_unseen_positions` (selected
+positions where the sequence has a gap, or a residue never seen in that column), and
+`identity_best_reference`, `dropped_residues`, `conflicting_columns` and
+`columns_without_reference`, which describe the alignment of that sequence.

@@ -16,15 +16,20 @@ out and counted, because they cannot take part in a divergence.
     unknowns[0].diagnostics()  # how reliable that alignment is
 """
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Optional
 
+import numpy as np
 from Bio import SeqIO
 
-import numpy as np
-
 from .alignment import ColumnMapping, map_to_msa_columns, ungapped
+from .columns import vector_from_pairs
+from .data import alphabet_data, identity_data, universe_columns
 from .labels import labels_from_groups
+from .output import file_name
+from .prediction import fit_line, predict_sequence
+from .stats import center_ranks, fast_spearman_from_centered_x
+from .variants import singles_vector
 
 
 def read_sequences(path):
@@ -229,3 +234,133 @@ def selection_warnings(aligned, msa_sequences, columns):
         elif mine not in set(msa[:, int(c) - 1]):
             unseen.append(int(c))
     return gapped, unseen
+
+
+# --------------------------------------------------------------------------- one model per variant
+def msa_pair_data(case, encodings, verbose=True):
+    """
+    Reads the alignment of the case and builds the pair matrix of each encoding that is needed
+    ("identity", "alphabet"). The alphabet is loaded, or created if the case allows it, exactly as
+    a run does. Returns (ids, msa, phenotypes, {encoding: PairData}, labels or None).
+    """
+    from .run import _alphabet                      # same load-or-create as a run
+    ids, msa, phen = case.validate()
+    universe = universe_columns(msa, case.max_gaps)
+    data, labels = {}, None
+    if "identity" in encodings:
+        data["identity"] = identity_data(ids, msa, phen, universe)
+    if "alphabet" in encodings:
+        labels = _alphabet(case, ids, msa, phen, verbose)[0]
+        data["alphabet"] = alphabet_data(labels, universe, ids)
+    return ids, msa, phen, data, labels
+
+
+def msa_divergence(data, selection):
+    """
+    Divergence of every pair of the MSA with a selection, built exactly as the method builds it.
+    Fails if a selected column is not in the data, which means they do not come from the same run.
+    """
+    at = {c: i for i, c in enumerate(data.col_list)}
+    missing = sorted({int(c) for c in selection.positions} - set(at))
+    if missing:
+        raise ValueError(
+            f"Columns {missing} of the selection of {selection.variant!r} are not in the alignment data "
+            "(they were filtered out by gaps or they do not vary). The positions do not come from this "
+            "alignment with this max_gaps.")
+    if selection.mode == "singles":
+        idx = np.array([at[int(c)] for c in selection.items], dtype=np.int64)
+        return singles_vector(data.X, idx, selection.weights)
+    idx = np.array([[at[int(a)], at[int(b)]] for a, b in selection.items], dtype=np.int64)
+    return vector_from_pairs(data.X, idx, selection.weights)
+
+
+@dataclass
+class PhenotypeModel:
+    """
+    What is needed to predict the phenotype of one sequence with one variant: its positions and
+    weights, and the line |ΔPh| = a·divergence + b fitted over all the pairs of the alignment.
+
+    The model of each variant is independent and uses the pair matrix of its own encoding, so the
+    encodings never get mixed. It is built once and then used for as many sequences as needed,
+    which is also what the design of sequences will do.
+    """
+    variant: str
+    encoding: str
+    selection: object                 # SavedSelection
+    data: object                      # PairData of its encoding
+    msa_sequences: object
+    phen: np.ndarray
+    labels: object = None             # only for the alphabet encoding
+    divergence: np.ndarray = None     # of every pair of the MSA, with this selection
+    a: float = 0.0
+    b: float = 0.0
+    r: float = 0.0
+    rho: float = np.nan               # recomputed from `divergence`
+    replicate_lines: list = field(default_factory=list)   # (a, b, training sequences) of each replicate
+    cv_r2: float = np.nan             # r² of the run, for reference
+
+    @property
+    def n_positions(self):
+        return len(self.selection.positions)
+
+    @property
+    def n_pairs(self):
+        return len(self.selection.items) if self.selection.mode == "pairs" else None
+
+    def fit(self, train=None):
+        """The line over every pair of the alignment, or only over the pairs within `train`."""
+        if train is None:
+            return fit_line(self.divergence, self.data.dif)
+        inside = np.isin(self.data.iu, train) & np.isin(self.data.ju, train)
+        return fit_line(self.divergence[inside], self.data.dif[inside])
+
+    def phenotype(self, divergence, partners=None, line=None):
+        """Phenotype of a sequence from its divergence against the MSA (or against `partners`)."""
+        a, b = (self.a, self.b) if line is None else line[:2]
+        if partners is None:
+            return float(predict_sequence(divergence, a, b, self.phen))
+        return float(predict_sequence(divergence[partners], a, b, self.phen[partners]))
+
+    def predict(self, aligned):
+        """
+        Predicts the phenotype of a sequence written on the columns of the MSA, using the whole
+        alignment as the training set, and repeats the prediction with the model of each replicate
+        (which only ever saw its own 90 % of the sequences) to see how much the answer moves.
+        """
+        d = sequence_divergence(aligned, self.msa_sequences, self.selection, self.encoding, self.labels)
+        replicates = [self.phenotype(d, partners=train, line=line) for line, train in self.replicate_lines]
+        gapped, unseen = selection_warnings(aligned, self.msa_sequences, self.selection.positions)
+        fitted = self.divergence
+        return {"predicted_phenotype": self.phenotype(d),
+                "replicates_mean": float(np.mean(replicates)) if replicates else np.nan,
+                "replicates_sd": float(np.std(replicates)) if replicates else np.nan,
+                "n_replicates": len(replicates),
+                "min_divergence": float(d.min()), "max_divergence": float(d.max()),
+                "outside_fitted_range": bool(d.max() > fitted.max() or d.min() < fitted.min()),
+                "gapped_positions": gapped, "unseen_positions": unseen,
+                "n_gapped_positions": len(gapped), "n_unseen_positions": len(unseen)}
+
+
+def build_model(variant, encoding, selection, data, msa_sequences, phen, labels=None,
+                partitions=(), expected_rho=None, cv_r2=np.nan, rho_tolerance=1e-9) -> PhenotypeModel:
+    """
+    Builds the model of one variant: rebuilds the divergence of the MSA with its positions and
+    weights, fits the line over all the pairs and one line per replicate.
+
+    expected_rho  the ρ the run reported for this variant. When it is given, the ρ recomputed here
+                  has to match it: that is what says that the positions, the pairs and the weights
+                  were read and paired correctly, and that the alignment is still the one of the run.
+    """
+    model = PhenotypeModel(variant, encoding, selection, data, msa_sequences, phen, labels,
+                           divergence=msa_divergence(data, selection), cv_r2=float(cv_r2))
+    xc, sx = center_ranks(data.dif)
+    model.rho = float(fast_spearman_from_centered_x(xc, sx, model.divergence))
+    if expected_rho is not None and not np.isnan(expected_rho):
+        if abs(model.rho - float(expected_rho)) > rho_tolerance:
+            raise ValueError(
+                f"The ρ of {variant!r} rebuilt from positions_{file_name(variant)}.csv is {model.rho:.12f} "
+                f"and the run reported {float(expected_rho):.12f}. The positions, the weights or the "
+                "alignment are not the ones of that run.")
+    model.a, model.b, model.r = model.fit()
+    model.replicate_lines = [(model.fit(train), train) for train, _ in partitions]
+    return model

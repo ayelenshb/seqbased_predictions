@@ -137,3 +137,20 @@ def read_selected_positions(results_dir, case_name, variant):
     """
     sel = read_selection(results_dir, case_name, variant)
     return sel.positions, sel.pairs
+
+
+def read_summary(results_dir, case_name):
+    """The summary.csv of a run (<results_dir>/<case_name>/summary.csv), one row per variant."""
+    path = os.path.join(results_dir, case_name, "summary.csv")
+    if not os.path.exists(path):
+        raise ValueError(f"Not found: {path}")
+    return pd.read_csv(path)
+
+
+def read_run_config(results_dir, case_name):
+    """The configuration a run was made with (<results_dir>/<case_name>/config_used.json)."""
+    path = os.path.join(results_dir, case_name, "config_used.json")
+    if not os.path.exists(path):
+        raise ValueError(f"Not found: {path}")
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)

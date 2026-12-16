@@ -5,8 +5,13 @@ an existing MSA, without modifying the MSA.
 The sequence is aligned pairwise (BLOSUM62) to one or more reference sequences of the MSA,
 and each of its residues is assigned to the MSA column of the reference residue it is aligned to.
 Residues aligned to gaps of the reference (insertions with respect to the MSA) have no column and
-are left out. With several references, each column takes the residue that most references assign
-to it (ties: the best-scoring reference).
+are left out.
+
+With several references the best one decides: it fixes every column where it has a residue, and
+the others only fill the columns where it has a gap, with residues it did not place. That way a
+deletion in the best reference does not leave a hole, and a sequence that is already in the MSA
+comes back to its own row untouched. A column where the references disagree is reported as a
+conflict even though the best one decides it.
 
 Alignment mode:
   "global"  aligns the whole sequences (with free_end_gaps=True the end gaps are not penalized).
@@ -15,7 +20,7 @@ Alignment mode:
             fragments or carry expression tags: in global mode a tag can end up aligned to unrelated
             MSA columns.
 """
-from collections import Counter
+
 from dataclasses import dataclass, field
 from typing import List
 
@@ -89,8 +94,10 @@ class ColumnMapping:
     scores        alignment score of each reference
     identity      fraction of identical residues between the sequence and the best reference, over
                   the aligned positions
-    conflicts     columns (1-based) where the references assign different residues
+    conflicts     columns (1-based) where the references assign different residues: the best one
+                  decides, but the alignment of that column is ambiguous
     uncovered     columns (1-based) where none of the references has a residue
+    filled        how many columns were filled by a reference other than the best one
     """
     index: np.ndarray
     references: List[int]
@@ -98,6 +105,7 @@ class ColumnMapping:
     identity: float
     conflicts: List[int] = field(default_factory=list)
     uncovered: List[int] = field(default_factory=list)
+    filled: int = 0
 
     def column_to_residue(self):
         """{column (1-based): residue index (0-based)} for the columns with an assigned residue."""
@@ -141,7 +149,7 @@ def map_to_msa_columns(seq, msa_sequences, n_references=1, references=None, mode
         scores = [float(aligner.score(seq, ungapped("".join(_row(msa_sequences, r))))) for r in references]
 
     L = len(_row(msa_sequences, references[0]))
-    votes = [[] for _ in range(L)]          # per column: residue index assigned by each reference with a residue
+    votes = [[] for _ in range(L)]      # per column: (reference, residue index) of each reference with a residue
     identity = np.nan
     for k, r in enumerate(references):
         row = _row(msa_sequences, r)
@@ -152,33 +160,35 @@ def map_to_msa_columns(seq, msa_sequences, n_references=1, references=None, mode
         aln = align_pair(seq, ref, aligner=aligner)
         corr = residue_correspondence(aln)        # residue of `seq` aligned to each residue of the reference
         for c, i in zip(cols, corr):
-            votes[c].append(int(i))
+            votes[c].append((k, int(i)))
         if k == 0:
             pairs = [(i, j) for j, i in enumerate(corr) if i >= 0]
             identity = (sum(seq[i] == ref[j] for i, j in pairs) / len(pairs)) if pairs else np.nan
 
     index = np.full(L, -1, dtype=np.int64)
     conflicts, uncovered = [], []
+    # the best reference decides every column where it has a residue, including saying that the
+    # sequence has nothing there (-1). A column is ambiguous when the references disagree.
     for c, v in enumerate(votes):
         if not v:
             uncovered.append(c + 1)
             continue
-        counts = Counter(v)
-        top = max(counts.values())
-        winners = [x for x in v if counts[x] == top]   # in reference order: ties go to the best reference
-        index[c] = winners[0]
-        if len(counts) > 1:
+        if len({i for _, i in v}) > 1:
             conflicts.append(c + 1)
-    # with several references a residue could end up in two columns; it keeps the first one
-    seen = set()
-    for c in range(L):
-        i = int(index[c])
-        if i < 0:
+        if v[0][0] == 0:
+            index[c] = v[0][1]
+    used = {int(i) for i in index if i >= 0}
+    # the other references only fill the columns where the best one has a gap, with residues it did
+    # not place. Without this the alignment would stop where the best reference has a deletion.
+    filled = 0
+    for c, v in enumerate(votes):
+        if not v or v[0][0] == 0:
             continue
-        if i in seen:
-            index[c] = -1
-            conflicts.append(c + 1)
-        else:
-            seen.add(i)
-    conflicts = sorted(set(conflicts))
-    return ColumnMapping(index, references, [float(s) for s in scores], float(identity), conflicts, uncovered)
+        for _, i in v:                  # in reference order: the best of them that has a free residue
+            if i >= 0 and i not in used:
+                index[c] = i
+                used.add(i)
+                filled += 1
+                break
+    return ColumnMapping(index, references, [float(s) for s in scores], float(identity),
+                         sorted(set(conflicts)), uncovered, filled)

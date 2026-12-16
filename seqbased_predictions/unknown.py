@@ -21,7 +21,10 @@ from typing import List, Optional
 
 from Bio import SeqIO
 
+import numpy as np
+
 from .alignment import ColumnMapping, map_to_msa_columns, ungapped
+from .labels import labels_from_groups
 
 
 def read_sequences(path):
@@ -140,3 +143,89 @@ def write_aligned_fasta(path, aligned_sequences, width=60):
             f.write(f">{a.seq_id}\n")
             for i in range(0, len(a.aligned), width):
                 f.write(a.aligned[i:i + width] + "\n")
+
+
+# --------------------------------------------------------------------------- divergence
+def sequence_labels(aligned, labels):
+    """
+    Group of each residue of a sequence written on the columns of the MSA, with -1 where the residue
+    was not seen in that column (the groups of a column are built from the residues observed there).
+
+    -1 is the label that makes a residue differ from every sequence of the alignment, including from
+    another -1. No sequence of the MSA ever gets it.
+    """
+    if labels.groups is None:
+        raise ValueError("The alphabet does not store the groups of each column, so a sequence that is "
+                         "not in the alignment cannot be placed on it. Create the alphabet again.")
+    if len(aligned) != labels.n_col:
+        raise ValueError(f"The sequence has {len(aligned)} columns and the alphabet {labels.n_col}")
+    groups_per_column = [str(g).split("|") for g in labels.groups]
+    return labels_from_groups(np.array([list(aligned)]), groups_per_column)[0]
+
+
+def column_indicators(aligned, msa_sequences, columns, encoding, labels=None):
+    """
+    (n_seq, n_columns) matrix of 0/1: 1 where the sequence differs from that sequence of the MSA.
+
+    columns   columns of the alignment (1-based)
+    encoding  "identity" (residues) or "alphabet" (groups of the case alphabet, which `labels` carries)
+
+    It is the same rule with which the pair matrix of the MSA is built: by identity, two residues
+    differ when they are not the same character, so a gap differs from any residue and matches
+    another gap; by alphabet, they differ unless they have the same label and that label is valid.
+    """
+    cols = np.asarray(columns, dtype=np.int64) - 1
+    if encoding == "identity":
+        msa = np.asarray(msa_sequences)
+        if msa.ndim == 1 or msa.dtype.kind != "U":
+            msa = np.array([list(str(r.seq) if hasattr(r, "seq") else str(r)).copy() for r in msa_sequences])
+        mine = np.array(list(aligned))[cols]
+        return (msa[:, cols] != mine[None, :]).astype(np.uint8)
+    if encoding == "alphabet":
+        if labels is None:
+            raise ValueError("The alphabet encoding needs the labels of the case (labels.load_labels)")
+        mine = sequence_labels(aligned, labels)[cols]
+        theirs = labels.labels[:, cols]
+        return ((theirs != mine[None, :]) | (mine[None, :] == -1)).astype(np.uint8)
+    raise ValueError(f"Unknown encoding: {encoding!r}")
+
+
+def sequence_divergence(aligned, msa_sequences, selection, encoding, labels=None):
+    """
+    Divergence of a sequence against each sequence of the MSA, with a selection of positions.
+
+    It is the same quantity that the method computes for every pair of the alignment, only that one
+    of the two sequences is not in it: the weighted sum of the positions where they differ, or of
+    the pairs of positions where they differ at both (epistasis).
+    """
+    columns = selection.positions
+    indicators = column_indicators(aligned, msa_sequences, columns, encoding, labels)
+    at = {c: k for k, c in enumerate(columns)}
+    weights = np.asarray(selection.weights, dtype=np.float64)
+    if selection.mode == "singles":
+        chosen = indicators[:, [at[int(c)] for c in selection.items]]
+    else:
+        a = [at[int(p[0])] for p in selection.items]
+        b = [at[int(p[1])] for p in selection.items]
+        chosen = indicators[:, a] & indicators[:, b]
+    return chosen.astype(np.float64) @ weights
+
+
+def selection_warnings(aligned, msa_sequences, columns):
+    """
+    Selected columns where the sequence has a gap, and where it has a residue that was never seen in
+    that column of the MSA. Both make the divergence of that column less meaningful: a gap may come
+    from the alignment rather than from the sequence, and an unseen residue differs from the whole
+    alignment by construction.
+    """
+    msa = np.asarray(msa_sequences)
+    if msa.ndim == 1 or msa.dtype.kind != "U":
+        msa = np.array([list(str(r.seq) if hasattr(r, "seq") else str(r)) for r in msa_sequences])
+    gapped, unseen = [], []
+    for c in columns:
+        mine = aligned[int(c) - 1]
+        if mine == "-":
+            gapped.append(int(c))
+        elif mine not in set(msa[:, int(c) - 1]):
+            unseen.append(int(c))
+    return gapped, unseen

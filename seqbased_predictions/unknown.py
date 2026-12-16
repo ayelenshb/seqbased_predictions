@@ -20,16 +20,19 @@ from dataclasses import dataclass, field
 from typing import List, Optional
 
 import numpy as np
+import pandas as pd
 from Bio import SeqIO
 
 from .alignment import ColumnMapping, map_to_msa_columns, ungapped
 from .columns import vector_from_pairs
+from .config import VARIANTS
 from .data import alphabet_data, identity_data, universe_columns
 from .labels import labels_from_groups
-from .output import file_name
-from .prediction import fit_line, predict_sequence
+from .output import (SavedSelection, columns_text, file_name, read_run_config, read_selection,
+                     read_summary)
+from .prediction import fit_line, make_partitions, predict_sequence
 from .stats import center_ranks, fast_spearman_from_centered_x
-from .variants import singles_vector
+from .variants import fixed_selection, select, singles_vector
 
 
 def read_sequences(path):
@@ -364,3 +367,169 @@ def build_model(variant, encoding, selection, data, msa_sequences, phen, labels=
     model.a, model.b, model.r = model.fit()
     model.replicate_lines = [(model.fit(train), train) for train, _ in partitions]
     return model
+
+
+# --------------------------------------------------------------------------- predicting
+# Fields of the configuration that have to be the same as the run the positions come from: the ones
+# that decide which positions are selected, and the ones that decide the replicates. Left out:
+# name, phenotype, variants, literature, n_controls, n_permutations, results_dir, and alphabet,
+# which is only a path and whose contents are checked against the alignment when it is loaded.
+SAME_RUN_FIELDS = ("fasta", "phenotype_index", "max_gaps", "seed", "lambda_reg", "mcmc",
+                   "alphabet_iterations", "alphabet_alpha", "replicates", "train_fraction")
+
+
+def check_same_run(case, results_dir=None):
+    """
+    Checks that the case is the one the run was made with. Positions selected with one configuration
+    cannot be used to predict with another, so this stops naming the field that differs instead of
+    giving a number that looks fine.
+    """
+    results_dir = results_dir or case.results_dir
+    stored = read_run_config(results_dir, case.name)["case"]
+    mine = case.as_dict()
+    differences = []
+    for attr in SAME_RUN_FIELDS:
+        theirs, ours = stored.get(attr), mine.get(attr)
+        if attr == "fasta":
+            theirs, ours = os.path.abspath(str(theirs)), os.path.abspath(str(ours))
+        if theirs != ours:
+            differences.append(f"{attr}: the run used {stored.get(attr)!r} and you are passing {mine.get(attr)!r}")
+    if differences:
+        raise ValueError(f"The configuration is not the one of the run in "
+                         f"{os.path.join(results_dir, case.name)}:\n  - " + "\n  - ".join(differences)
+                         + "\nUse the same configuration, or positions='compute' to select the positions now.")
+
+
+def _as_saved(selection):
+    """A Selection just computed, in the same shape it would have if read back from its CSV."""
+    return SavedSelection(selection.name, selection.mode, list(selection.columns),
+                          np.asarray(selection.weights, dtype=np.float64))
+
+
+def _compute_selections(case, data, variants, verbose=True):
+    """
+    Selects the positions now, with the seeds of the case, which give the same answer a run would.
+    Returns {variant: (selection, encoding)}.
+    """
+    chosen = {}
+    for name in variants:
+        encoding, mode, method = VARIANTS[name]
+        if verbose:
+            print(f"  -- {name} ({encoding}, {mode}, {method})")
+        chosen[name] = (_as_saved(select(name, encoding, mode, method, data[encoding], case,
+                                         rng_mcmc=case.rng(f"mcmc:{name}"), verbose=verbose)), encoding)
+    if case.literature:
+        for encoding, d in data.items():
+            selection = fixed_selection(f"Literature ({encoding})", encoding, case.literature, d)
+            if len(selection.idx):
+                chosen[selection.name] = (_as_saved(selection), encoding)
+    return chosen
+
+
+def predict_unknown(case, unknown_fasta, variants=None, positions="auto", align=True, n_references=5,
+                    replicate_spread=True, observed_from_id=False, out_dir=None, verbose=True):
+    """
+    Predicts the phenotype of sequences that are not in the alignment, with each variant of the method.
+
+    case              the case the positions come from, or the one to select them with
+    unknown_fasta     FASTA with the sequences to characterize; they need no phenotype
+    variants          which ones to use; by default every variant of the run
+    positions         "auto": the positions of the run when there is one, otherwise they are selected
+                      now; "results" and "compute" force one or the other
+    align             True aligns each sequence to the MSA, False takes them as already aligned
+    n_references      MSA sequences used as references to align each one
+    replicate_spread  also predicts with the model of each replicate, to see how much the answer moves
+    observed_from_id  reads the phenotype of each sequence from its ID, as the alignment does, to
+                      compare it against the predicted one. It is off by default because an
+                      uncharacterized sequence has no phenotype, and any ID with an underscore and a
+                      number would give one that is not real
+
+    Writes unknown_predictions.csv and unknowns_aligned.fasta in `out_dir` (the results folder of the
+    case by default) and returns the table.
+    """
+    if positions not in ("auto", "results", "compute"):
+        raise ValueError("positions must be 'auto', 'results' or 'compute'")
+    folder = case.folder
+    has_run = os.path.exists(os.path.join(folder, "summary.csv"))
+    from_results = has_run if positions == "auto" else positions == "results"
+    if from_results and not has_run:
+        raise ValueError(f"There is no run of {case.name!r} in {folder}. Run the case first, or use "
+                         "positions='compute' to select the positions now.")
+
+    summary = None
+    if from_results:
+        check_same_run(case)
+        summary = read_summary(case.results_dir, case.name).set_index("variant")
+        names = [v for v in summary.index if variants is None or v in variants]
+        if not names:
+            raise ValueError(f"None of {list(variants)} is in {os.path.join(folder, 'summary.csv')}, "
+                             f"which has {list(summary.index)}")
+        encodings = {summary.loc[v, "encoding"] for v in names}
+    else:
+        names = list(case.variants if variants is None else variants)
+        unknown_names = [v for v in names if v not in VARIANTS]
+        if unknown_names:
+            raise ValueError(f"Unknown variants: {unknown_names}. Available: {list(VARIANTS)}")
+        encodings = {VARIANTS[v][0] for v in names}
+        if case.literature:                 # the literature is evaluated on every encoding in play
+            encodings |= {"identity"}
+    if verbose:
+        print(f"{case.name}: positions "
+              + (f"from the run in {folder}" if from_results else "selected now"))
+
+    ids, msa, phen, data, labels = msa_pair_data(case, encodings, verbose)
+    if from_results:
+        chosen = {v: (read_selection(case.results_dir, case.name, v), summary.loc[v, "encoding"])
+                  for v in names}
+    else:
+        chosen = _compute_selections(case, data, names, verbose)
+    partitions = (make_partitions(len(ids), case.replicates, case.train_fraction, case.rng("particiones"))
+                  if replicate_spread else ())
+
+    models = {}
+    for variant, (selection, encoding) in chosen.items():
+        models[variant] = build_model(
+            variant, encoding, selection, data[encoding], msa, phen, labels, partitions=partitions,
+            expected_rho=summary.loc[variant, "rho"] if from_results else None,
+            cv_r2=summary.loc[variant, "r2_mean"] if from_results else np.nan)
+
+    unknowns = align_to_msa(unknown_fasta, msa, align=align, n_references=n_references,
+                            phenotype_index=case.phenotype_index if observed_from_id else None)
+    if verbose:
+        print(f"  {len(unknowns)} sequences read from {unknown_fasta}"
+              + (f", aligned to the {len(msa[0])} columns of the alignment" if align else "")
+              + f"; {len(models)} variants")
+
+    rows = []
+    for u in unknowns:
+        diagnostics = u.diagnostics()
+        for variant, model in models.items():
+            r = model.predict(u.aligned)
+            rows.append({
+                "sequence": u.seq_id, "variant": variant, "encoding": model.encoding,
+                "predicted_phenotype": r["predicted_phenotype"], "observed_phenotype": u.observed,
+                "replicates_mean": r["replicates_mean"], "replicates_sd": r["replicates_sd"],
+                "n_replicates": r["n_replicates"], "cv_r2": model.cv_r2, "rho": model.rho,
+                "n_positions": model.n_positions, "n_pairs": model.n_pairs,
+                "min_divergence": r["min_divergence"], "max_divergence": r["max_divergence"],
+                "outside_fitted_range": r["outside_fitted_range"],
+                "n_gapped_positions": r["n_gapped_positions"],
+                "n_unseen_positions": r["n_unseen_positions"],
+                "gapped_positions": columns_text(r["gapped_positions"]),
+                "unseen_positions": columns_text(r["unseen_positions"]),
+                "identity_best_reference": diagnostics.get("identity_best_reference", np.nan),
+                "dropped_residues": diagnostics["dropped_residues"],
+                "conflicting_columns": diagnostics.get("conflicting_columns", 0),
+                "columns_without_reference": diagnostics.get("columns_without_reference", 0),
+            })
+    table = pd.DataFrame(rows)
+    if not replicate_spread:
+        table = table.drop(columns=["replicates_mean", "replicates_sd", "n_replicates"])
+
+    out_dir = out_dir or folder
+    os.makedirs(out_dir, exist_ok=True)
+    table.to_csv(os.path.join(out_dir, "unknown_predictions.csv"), index=False)
+    write_aligned_fasta(os.path.join(out_dir, "unknowns_aligned.fasta"), unknowns)
+    if verbose:
+        print(f"  done -> {os.path.join(out_dir, 'unknown_predictions.csv')}")
+    return table
